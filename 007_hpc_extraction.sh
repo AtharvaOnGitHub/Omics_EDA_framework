@@ -36,40 +36,50 @@
 
 set -euo pipefail
 
-VENV=/rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm
+VENV=/rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm-torch271
 MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 
 # ---------------------------------------------------------------------------
 # SETUP (run these by hand on a login node, once):
 #
 #   module purge && module load bear-apps/2024a
-#   module load Python/3.12.3-GCCcore-13.3.0
-#   export PYTHONNOUSERSITE=1
-#   python -m venv /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm
-#   source /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm/bin/activate
+#   module load PyTorch/2.7.1-foss-2024a-CUDA-12.6.0
+#   export PIP_CACHE_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/.cache/pip
+#   export TMPDIR=/rds/projects/a/acharjea-multi-omics/Atharva/tmp
+#   mkdir -p "$PIP_CACHE_DIR" "$TMPDIR"
+#
+#   python -m venv --system-site-packages \
+#       /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm-torch271
+#   source /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm-torch271/bin/activate
 #   pip install --upgrade pip
-#   pip install vllm pandas openpyxl        # pulls its own torch+CUDA wheels
+#   pip install "vllm==0.10.1.1" pandas openpyxl
 #
 #   export HF_HOME=/rds/projects/a/acharjea-multi-omics/Atharva/hf-cache
 #   huggingface-cli download openai/gpt-oss-20b \
 #       --local-dir /rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 #
-# vLLM pins torch tightly, so it gets a clean venv rather than the
-# PyTorch/2.7.1 module used by the training jobs. Do not mix the two.
+# WHY 0.10.1.1 AND NOT LATEST. vLLM pins torch with == , not >= . 0.31.0
+# requires torch==2.13.0, so against the PyTorch/2.7.1 module pip downloads
+# a second torch and you end up with two of them; 0.10.1.1 requires
+# torch==2.7.1, which is exactly what the module provides, so pip installs
+# no torch at all. --system-site-packages is what lets the venv see it.
+#
+# That version also makes flashinfer an optional extra rather than a hard
+# dependency, which removes two failures seen on 0.31.0: the flashinfer
+# sampling kernels JIT-compiling against a non-existent /usr/local/cuda/bin/nvcc
+# (job 57360281), and llguidance having no wheel and trying to bootstrap a
+# Rust toolchain into the quota-limited home directory.
+#
+# CUDA comes from the PyTorch module (CUDA-12.6.0), which is the documented
+# BlueBEAR route; no separate CUDA module is needed.
 # ---------------------------------------------------------------------------
 
 module purge
 module load bear-apps/2024a
-module load Python/3.12.3-GCCcore-13.3.0
-# CUDA for nvcc, not for torch: vLLM's wheel bundles its own CUDA runtime, but
-# FlashInfer JIT-compiles its sampling kernels at engine startup and shells out
-# to nvcc. Without this, startup dies on
-#   /bin/sh: /usr/local/cuda/bin/nvcc: No such file or directory
-# Verify the exact name with `module avail CUDA`.
-module load CUDA/12.6.0
-
-export CUDA_HOME="${EBROOTCUDA:-/usr/local/cuda}"
-export PATH="${CUDA_HOME}/bin:${PATH}"
+# Supplies torch 2.7.1 AND CUDA 12.6 (so nvcc is on PATH if anything JITs).
+# The venv is --system-site-packages over this, and vllm==0.10.1.1 pins
+# torch==2.7.1, so this module is the torch the job actually runs on.
+module load PyTorch/2.7.1-foss-2024a-CUDA-12.6.0
 
 # Every JIT/compile cache off $HOME: BlueBEAR home is quota-limited and
 # flashinfer/triton/inductor all default to ~/.cache, which is what exhausted
@@ -82,9 +92,8 @@ export VLLM_CACHE_ROOT="${XDG_CACHE_HOME}/vllm"
 mkdir -p "${TRITON_CACHE_DIR}" "${FLASHINFER_CACHE_DIR}" \
          "${TORCHINDUCTOR_CACHE_DIR}" "${VLLM_CACHE_ROOT}"
 
-# Prefer vLLM's native sampler, which needs no toolchain at all. If this run
-# works, the CUDA module above is belt-and-braces; drop it only if you have
-# confirmed nothing else JITs.
+# Native sampler, no toolchain. flashinfer is not installed at 0.10.1.1, so
+# this is only insurance against it arriving via some other dependency.
 export VLLM_USE_FLASHINFER_SAMPLER=0
 
 export PYTHONNOUSERSITE=1
@@ -118,6 +127,10 @@ if [ ! -f 007_hpc_vllm_extraction.py ]; then
 fi
 
 nvidia-smi
+echo ""
+# One line of provenance. If torch is ever not 2.7.1, or vllm not 0.10.1.1,
+# the venv has drifted from the module and that is the first thing to check.
+python -c "import torch, vllm; print(f'torch={torch.__version__} vllm={vllm.__version__} cuda={torch.version.cuda} sm={torch.cuda.get_device_capability()}')"
 echo ""
 echo "model=${MODEL_DIR}"
 echo "rows=$( [ -n "${LIMIT:-}" ] && echo "first ${LIMIT}" || echo "all" )"
