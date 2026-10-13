@@ -61,6 +61,31 @@ MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 module purge
 module load bear-apps/2024a
 module load Python/3.12.3-GCCcore-13.3.0
+# CUDA for nvcc, not for torch: vLLM's wheel bundles its own CUDA runtime, but
+# FlashInfer JIT-compiles its sampling kernels at engine startup and shells out
+# to nvcc. Without this, startup dies on
+#   /bin/sh: /usr/local/cuda/bin/nvcc: No such file or directory
+# Verify the exact name with `module avail CUDA`.
+module load CUDA/12.6.0
+
+export CUDA_HOME="${EBROOTCUDA:-/usr/local/cuda}"
+export PATH="${CUDA_HOME}/bin:${PATH}"
+
+# Every JIT/compile cache off $HOME: BlueBEAR home is quota-limited and
+# flashinfer/triton/inductor all default to ~/.cache, which is what exhausted
+# the quota during install.
+export XDG_CACHE_HOME=/rds/projects/a/acharjea-multi-omics/Atharva/.cache
+export TRITON_CACHE_DIR="${XDG_CACHE_HOME}/triton"
+export FLASHINFER_CACHE_DIR="${XDG_CACHE_HOME}/flashinfer"
+export TORCHINDUCTOR_CACHE_DIR="${XDG_CACHE_HOME}/inductor"
+export VLLM_CACHE_ROOT="${XDG_CACHE_HOME}/vllm"
+mkdir -p "${TRITON_CACHE_DIR}" "${FLASHINFER_CACHE_DIR}" \
+         "${TORCHINDUCTOR_CACHE_DIR}" "${VLLM_CACHE_ROOT}"
+
+# Prefer vLLM's native sampler, which needs no toolchain at all. If this run
+# works, the CUDA module above is belt-and-braces; drop it only if you have
+# confirmed nothing else JITs.
+export VLLM_USE_FLASHINFER_SAMPLER=0
 
 export PYTHONNOUSERSITE=1
 # SLURM sends SIGKILL at the walltime limit and a killed process never flushes
