@@ -36,60 +36,53 @@
 
 set -euo pipefail
 
-VENV=/rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm-torch271
+VENV=/rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm
 MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 
 # ---------------------------------------------------------------------------
 # SETUP (run these by hand on a login node, once):
 #
 #   module purge && module load bear-apps/2024a
-#   module load PyTorch/2.7.1-foss-2024a-CUDA-12.6.0
+#   module load Python/3.12.3-GCCcore-13.3.0
 #   export PIP_CACHE_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/.cache/pip
 #   export TMPDIR=/rds/projects/a/acharjea-multi-omics/Atharva/tmp
 #   mkdir -p "$PIP_CACHE_DIR" "$TMPDIR"
 #
-#   python -m venv --system-site-packages \
-#       /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm-torch271
-#   source /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm-torch271/bin/activate
+#   python -m venv /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm
+#   source /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm/bin/activate
 #   pip install --upgrade pip
-#   pip install "vllm==0.10.1.1" "transformers>=4.55,<4.56" pandas openpyxl
+#   pip install vllm pandas openpyxl        # pulls its own torch; see below
 #
 #   export HF_HOME=/rds/projects/a/acharjea-multi-omics/Atharva/hf-cache
 #   huggingface-cli download openai/gpt-oss-20b \
 #       --local-dir /rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 #
-# WHY 0.10.1.1 AND NOT LATEST. vLLM pins torch with == , not >= . 0.31.0
-# requires torch==2.13.0, so against the PyTorch/2.7.1 module pip downloads
-# a second torch and you end up with two of them; 0.10.1.1 requires
-# torch==2.7.1, which is exactly what the module provides, so pip installs
-# no torch at all. --system-site-packages is what lets the venv see it.
+# WHY NOT THE PyTorch MODULE. Tried, and it cannot work. vLLM ships
+# precompiled CUDA extensions (_C, _moe_C) linked against the PyPI torch
+# wheel. BlueBEAR's PyTorch/2.7.1-foss-2024a-CUDA-12.6.0 is the same version
+# number but built from source by EasyBuild with GCC 13.3, so the C++ ABI
+# differs and the extension's ops never register. Job 57379398, on a venv
+# where torch was exactly 2.7.1 as required:
+#   AttributeError: '_OpNamespace' '_moe_C' object has no attribute 'topk_softmax'
+# Matching version strings is not matching ABI. torch and vLLM must come
+# from the same place, so both come from pip and the module tree supplies
+# only Python.
 #
-# That version also makes flashinfer an optional extra rather than a hard
-# dependency, which removes two failures seen on 0.31.0: the flashinfer
-# sampling kernels JIT-compiling against a non-existent /usr/local/cuda/bin/nvcc
-# (job 57360281), and llguidance having no wheel and trying to bootstrap a
-# Rust toolchain into the quota-limited home directory.
-#
-# CUDA comes from the PyTorch module (CUDA-12.6.0), which is the documented
-# BlueBEAR route; no separate CUDA module is needed.
-#
-# WHY transformers IS PINNED TOO. vLLM 0.10.1.1 asks only for
-# transformers>=4.55.0, so pip takes the newest -- a 5.x release a year
-# younger than this vLLM. Job 57376129 died on it:
-#   ImportError: regex>=2025.10.22 is required ... but found regex==2024.5.15
-# transformers declares regex loosely at install time and strictly at import,
-# so pip saw the module's regex 2024.5.15 as satisfying it and installed
-# nothing. 4.55 is the release that added gpt-oss support -- which is why
-# that floor exists -- and it predates the strict regex pin, so <4.56 keeps
-# the venv consistent with both the module stack and this vLLM.
+# CUDA/12.6.0 is loaded for nvcc only -- the wheel carries its own CUDA
+# runtime -- because anything that JIT-compiles shells out to a compiler.
+# With VLLM_USE_FLASHINFER_SAMPLER=0 nothing should compile, so this is
+# insurance rather than a requirement.
 # ---------------------------------------------------------------------------
 
 module purge
 module load bear-apps/2024a
-# Supplies torch 2.7.1 AND CUDA 12.6 (so nvcc is on PATH if anything JITs).
-# The venv is --system-site-packages over this, and vllm==0.10.1.1 pins
-# torch==2.7.1, so this module is the torch the job actually runs on.
-module load PyTorch/2.7.1-foss-2024a-CUDA-12.6.0
+module load Python/3.12.3-GCCcore-13.3.0
+# nvcc only. Do NOT load the PyTorch module here: its source-built torch is
+# ABI-incompatible with vLLM's precompiled extensions. See SETUP above.
+module load CUDA/12.6.0
+
+export CUDA_HOME="${EBROOTCUDA:-/usr/local/cuda}"
+export PATH="${CUDA_HOME}/bin:${PATH}"
 
 # Every JIT/compile cache off $HOME: BlueBEAR home is quota-limited and
 # flashinfer/triton/inductor all default to ~/.cache, which is what exhausted
@@ -140,7 +133,19 @@ nvidia-smi
 echo ""
 # One line of provenance. If torch is ever not 2.7.1, or vllm not 0.10.1.1,
 # the venv has drifted from the module and that is the first thing to check.
-python -c "import torch, vllm, transformers, regex; print(f'torch={torch.__version__} vllm={vllm.__version__} transformers={transformers.__version__} regex={regex.__version__} cuda={torch.version.cuda} sm={torch.cuda.get_device_capability()}')"
+python - <<'PY' || echo "provenance check failed — see the traceback above"
+for name in ("torch", "vllm", "transformers", "regex"):
+    try:
+        m = __import__(name)
+        print(f"{name}={getattr(m, '__version__', '?')}")
+    except Exception as e:
+        print(f"{name}=IMPORT FAILED: {type(e).__name__}: {e}")
+try:
+    import torch
+    print(f"cuda={torch.version.cuda} sm={torch.cuda.get_device_capability()}")
+except Exception as e:
+    print(f"cuda=UNAVAILABLE: {e}")
+PY
 echo ""
 echo "model=${MODEL_DIR}"
 echo "rows=$( [ -n "${LIMIT:-}" ] && echo "first ${LIMIT}" || echo "all" )"
