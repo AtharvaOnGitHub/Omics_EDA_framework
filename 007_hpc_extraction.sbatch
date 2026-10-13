@@ -80,8 +80,17 @@ if [ ! -d "${MODEL_DIR}" ]; then
 fi
 
 source "${VENV}/bin/activate"
-cd "$(dirname "$(readlink -f "$0")")"
+
+# SLURM_SUBMIT_DIR, not $0: slurmd copies the batch script into
+# /var/spool/slurmd/job<id>/ before running it, so $0 points at the spool
+# copy and dirname $0 is a directory containing nothing but that copy.
+cd "${SLURM_SUBMIT_DIR:-$(dirname "$(readlink -f "$0")")}"
 mkdir -p logs
+
+if [ ! -f 007_hpc_vllm_extraction.py ]; then
+    echo "007_hpc_vllm_extraction.py not found in $(pwd) — submit from the repo." >&2
+    exit 2
+fi
 
 nvidia-smi
 echo ""
