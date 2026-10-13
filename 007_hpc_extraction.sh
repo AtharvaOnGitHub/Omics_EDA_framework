@@ -13,9 +13,9 @@
 
 # Batched LLM metadata extraction over hypertension_datasets.xlsx.
 #
-#   sbatch 007_hpc_extraction.sbatch              # all 914 rows, reusing checkpoint
-#   sbatch 007_hpc_extraction.sbatch --redo-all   # re-extract all 914 (recommended)
-#   LIMIT=20 sbatch 007_hpc_extraction.sbatch     # smoke test first
+#   sbatch 007_hpc_extraction.sh              # all 914 rows, reusing checkpoint
+#   sbatch 007_hpc_extraction.sh --redo-all   # re-extract all 914 (recommended)
+#   LIMIT=20 sbatch 007_hpc_extraction.sh     # smoke test first
 #
 # RUN THE SMOKE TEST FIRST. It confirms the venv, the weights and the guided
 # decoding path before you spend a full queue slot.

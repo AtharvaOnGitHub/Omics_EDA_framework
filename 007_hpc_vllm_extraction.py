@@ -18,7 +18,7 @@ Usage (on a GPU node):
 Notes:
   * --model may be a HuggingFace id (needs network) or a local directory.
     Many HPC compute nodes have no outbound network: pre-download on a login
-    node, then pass the local path. See the companion .sbatch script.
+    node, then pass the local path. See the companion 007_hpc_extraction.sh script.
   * Guided JSON decoding is used when available, which makes malformed output
     structurally impossible and removes the need for a retry loop.
 """
