@@ -52,7 +52,7 @@ MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 #       /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm-torch271
 #   source /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm-torch271/bin/activate
 #   pip install --upgrade pip
-#   pip install "vllm==0.10.1.1" pandas openpyxl
+#   pip install "vllm==0.10.1.1" "transformers>=4.55,<4.56" pandas openpyxl
 #
 #   export HF_HOME=/rds/projects/a/acharjea-multi-omics/Atharva/hf-cache
 #   huggingface-cli download openai/gpt-oss-20b \
@@ -72,6 +72,16 @@ MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 #
 # CUDA comes from the PyTorch module (CUDA-12.6.0), which is the documented
 # BlueBEAR route; no separate CUDA module is needed.
+#
+# WHY transformers IS PINNED TOO. vLLM 0.10.1.1 asks only for
+# transformers>=4.55.0, so pip takes the newest -- a 5.x release a year
+# younger than this vLLM. Job 57376129 died on it:
+#   ImportError: regex>=2025.10.22 is required ... but found regex==2024.5.15
+# transformers declares regex loosely at install time and strictly at import,
+# so pip saw the module's regex 2024.5.15 as satisfying it and installed
+# nothing. 4.55 is the release that added gpt-oss support -- which is why
+# that floor exists -- and it predates the strict regex pin, so <4.56 keeps
+# the venv consistent with both the module stack and this vLLM.
 # ---------------------------------------------------------------------------
 
 module purge
@@ -130,7 +140,7 @@ nvidia-smi
 echo ""
 # One line of provenance. If torch is ever not 2.7.1, or vllm not 0.10.1.1,
 # the venv has drifted from the module and that is the first thing to check.
-python -c "import torch, vllm; print(f'torch={torch.__version__} vllm={vllm.__version__} cuda={torch.version.cuda} sm={torch.cuda.get_device_capability()}')"
+python -c "import torch, vllm, transformers, regex; print(f'torch={torch.__version__} vllm={vllm.__version__} transformers={transformers.__version__} regex={regex.__version__} cuda={torch.version.cuda} sm={torch.cuda.get_device_capability()}')"
 echo ""
 echo "model=${MODEL_DIR}"
 echo "rows=$( [ -n "${LIMIT:-}" ] && echo "first ${LIMIT}" || echo "all" )"
