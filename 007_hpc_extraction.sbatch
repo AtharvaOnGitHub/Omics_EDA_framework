@@ -1,0 +1,100 @@
+#!/bin/bash
+#SBATCH --qos=bbgpu
+# a100_80, not a100: the bare `a100` constraint resolves to a 40 GB card.
+#SBATCH --gres=gpu:a100_80:1
+#SBATCH --time=02:00:00
+#SBATCH --account=acharjea-multi-omics
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --job-name=omics_extract
+#SBATCH --output=logs/extract_%j.log
+
+# Batched LLM metadata extraction over hypertension_datasets.xlsx.
+#
+#   sbatch 007_hpc_extraction.sbatch              # all 914 rows, reusing checkpoint
+#   sbatch 007_hpc_extraction.sbatch --redo-all   # re-extract all 914 (recommended)
+#   LIMIT=20 sbatch 007_hpc_extraction.sbatch     # smoke test first
+#
+# RUN THE SMOKE TEST FIRST. It confirms the venv, the weights and the guided
+# decoding path before you spend a full queue slot.
+#
+# WALLTIME: two hours, not two days. Generation is only ~370k output tokens
+# over 914 prompts, which an a100_80 clears in minutes under continuous
+# batching; the cost is dominated by loading weights. A short walltime also
+# backfills far sooner than the 2-day training jobs in this project.
+#
+# 16 CORES / 64 G. The a100_80 nodes are 4 GPUs over 72 cores and 512 GB, so
+# one GPU's share is 18 cores and 128 GB. Staying under the share lets the
+# scheduler co-locate this with three other single-GPU jobs. vLLM is
+# GPU-bound here — the cores only matter for tokenisation and weight load.
+#
+# ONE-TIME SETUP, ON A LOGIN NODE (compute nodes have no outbound network):
+# see the SETUP block below. Both the venv and the weights must exist before
+# the first sbatch, or the job dies at import.
+
+set -euo pipefail
+
+VENV=/rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm
+MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
+
+# ---------------------------------------------------------------------------
+# SETUP (run these by hand on a login node, once):
+#
+#   module purge && module load bear-apps/2024a
+#   module load Python/3.12.3-GCCcore-13.3.0
+#   export PYTHONNOUSERSITE=1
+#   python -m venv /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm
+#   source /rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm/bin/activate
+#   pip install --upgrade pip
+#   pip install vllm pandas openpyxl        # pulls its own torch+CUDA wheels
+#
+#   export HF_HOME=/rds/projects/a/acharjea-multi-omics/Atharva/hf-cache
+#   huggingface-cli download openai/gpt-oss-20b \
+#       --local-dir /rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
+#
+# vLLM pins torch tightly, so it gets a clean venv rather than the
+# PyTorch/2.7.1 module used by the training jobs. Do not mix the two.
+# ---------------------------------------------------------------------------
+
+module purge
+module load bear-apps/2024a
+module load Python/3.12.3-GCCcore-13.3.0
+
+export PYTHONNOUSERSITE=1
+# SLURM sends SIGKILL at the walltime limit and a killed process never flushes
+# its stdout buffer, which reads as "it hung" rather than "it was cut off".
+export PYTHONUNBUFFERED=1
+
+export HF_HOME=/rds/projects/a/acharjea-multi-omics/Atharva/hf-cache
+export HF_HUB_OFFLINE=1          # weights are pre-staged; fail loudly if not
+
+if [ ! -d "${VENV}" ]; then
+    echo "No venv at ${VENV} — run the SETUP block in this script first." >&2
+    exit 2
+fi
+if [ ! -d "${MODEL_DIR}" ]; then
+    echo "No weights at ${MODEL_DIR} — run the SETUP block in this script first." >&2
+    exit 2
+fi
+
+source "${VENV}/bin/activate"
+cd "$(dirname "$(readlink -f "$0")")"
+mkdir -p logs
+
+nvidia-smi
+echo ""
+echo "model=${MODEL_DIR}"
+echo "rows=$( [ -n "${LIMIT:-}" ] && echo "first ${LIMIT}" || echo "all" )"
+echo ""
+
+python -u 007_hpc_vllm_extraction.py \
+    --model "${MODEL_DIR}" \
+    --max-model-len 4096 \
+    --gpu-mem-util 0.90 \
+    ${LIMIT:+--limit "${LIMIT}"} \
+    "$@"
+
+echo ""
+echo "done=$(date -Is)"

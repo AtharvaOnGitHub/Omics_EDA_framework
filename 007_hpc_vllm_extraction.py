@@ -1,0 +1,244 @@
+"""
+007_hpc_vllm_extraction.py
+===========================
+
+Batched agentic metadata extraction on a single GPU via vLLM. Intended for an
+HPC node (developed against BlueBEAR, 1x A100 80GB).
+
+Same prompt, schema, and output columns as 006_groq_agentic_extraction.py, so
+results are comparable and the checkpoint format is interchangeable. The
+difference is that every row is submitted as one batch rather than one HTTP
+request at a time, which removes the rate-limit problem entirely.
+
+Usage (on a GPU node):
+    python 007_hpc_vllm_extraction.py --model openai/gpt-oss-20b
+    python 007_hpc_vllm_extraction.py --limit 20          # smoke test
+    python 007_hpc_vllm_extraction.py --model /path/to/local/weights
+
+Notes:
+  * --model may be a HuggingFace id (needs network) or a local directory.
+    Many HPC compute nodes have no outbound network: pre-download on a login
+    node, then pass the local path. See the companion .sbatch script.
+  * Guided JSON decoding is used when available, which makes malformed output
+    structurally impossible and removes the need for a retry loop.
+"""
+
+import argparse
+import json
+import os
+import sys
+
+import pandas as pd
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+INPUT_PATH = os.path.join(BASE_DIR, "hypertension_datasets.xlsx")
+OUTPUT_PATH = os.path.join(BASE_DIR, "hypertension_datasets_agented.xlsx")
+CHECKPOINT_PATH = os.path.join(BASE_DIR, "hypertension_agented_checkpoint.jsonl")
+
+TITLE_COL, DESC_COL, KEY_COL = "title", "description", "accession"
+
+# Kept byte-identical to 006 so the two scripts produce comparable judgements.
+EXTRACTION_PROMPT = """You are a biomedical data curator. Given a dataset title and description, extract structured metadata and respond ONLY with a valid JSON object — no markdown, no explanation.
+
+Dataset Title: {title}
+Dataset Description: {description}
+
+Extract and return this exact JSON schema:
+{{
+  "contains_scrna_seq": "<Yes | No | Uncertain>",
+  "scrna_seq_notes": "<brief note or empty string>",
+
+  "contains_dna_seq": "<Yes | No | Uncertain>",
+  "dna_seq_notes": "<brief note or empty string>",
+
+  "contains_other_nonbulk_data": "<Yes | No | Uncertain>",
+  "other_nonbulk_data_types": "<comma-separated list of data types, e.g. ATAC-seq, spatial transcriptomics, or empty string>",
+  "other_nonbulk_notes": "<brief note or empty string>",
+
+  "organism": "<e.g. Homo sapiens, Mus musculus, or empty string if unknown>",
+  "tissue_type": "<e.g. endometrium, peritoneum, ovary, or empty string>",
+  "tissue_location": "<e.g. ectopic, eutopic, uterine wall, or empty string>",
+  "cell_types": "<comma-separated list of cell types if mentioned, or empty string>",
+  "tissue_notes": "<any other relevant tissue/sample context, or empty string>",
+
+  "multimorbidities": "<are any multimorbidities present. e.g. Diabetes, PCOS, Obsesity or No>",
+  "age": "<age range of patients. e.g. 18 to 24, 60+>",
+  "includes_infants": "<Yes | No | Uncertain>"
+}}
+
+Rules:
+- Use "Uncertain" only when the text is ambiguous not when information is simply absent (use No / Not specified / empty string).
+- For contains_scrna_seq: common indicators are single-cell RNA-seq, scRNA-seq, 10x Genomics (unless explicitly ATAC), Drop-seq, inDrop.
+- For contains_dna_seq: common indicators are WGS, WES, exome sequencing, genome sequencing, SNP array, GWAS.
+- For other_nonbulk_data: include spatial transcriptomics, ATAC-seq, CUT&RUN, CITE-seq, multiome, single-cell proteomics, imaging-based methods. Bulk RNA-seq alone does NOT qualify.
+- List all multimorbidities claimed in the text
+"""
+
+EXPECTED_KEYS = [
+    "contains_scrna_seq", "scrna_seq_notes",
+    "contains_dna_seq", "dna_seq_notes",
+    "contains_other_nonbulk_data", "other_nonbulk_data_types", "other_nonbulk_notes",
+    "organism", "tissue_type", "tissue_location", "cell_types", "tissue_notes",
+    "multimorbidities", "age", "includes_infants",
+]
+
+OUTPUT_COLUMN_NAMES = {
+    "contains_scrna_seq":          "scRNA-seq Present",
+    "scrna_seq_notes":             "scRNA-seq Notes",
+    "contains_dna_seq":            "DNA-seq Present",
+    "dna_seq_notes":               "DNA-seq Notes",
+    "contains_other_nonbulk_data": "Other Non-Bulk Data",
+    "other_nonbulk_data_types":    "Other Non-Bulk Types",
+    "other_nonbulk_notes":         "Other Non-Bulk Notes",
+    "organism":                    "Organism",
+    "tissue_type":                 "Tissue Type",
+    "tissue_location":             "Tissue Location",
+    "cell_types":                  "Cell Types",
+    "tissue_notes":                "Tissue Notes",
+    "multimorbidities":            "Multimorbidities",
+    "age":                         "Age",
+    "includes_infants":            "Includes Infants",
+}
+
+TRISTATE = {"type": "string", "enum": ["Yes", "No", "Uncertain"]}
+JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        k: (TRISTATE if k in {"contains_scrna_seq", "contains_dna_seq",
+                              "contains_other_nonbulk_data", "includes_infants"}
+            else {"type": "string"})
+        for k in EXPECTED_KEYS
+    },
+    "required": EXPECTED_KEYS,
+    "additionalProperties": False,
+}
+
+
+def load_rows(limit, checkpoint_path, redo_all):
+    df = pd.read_excel(INPUT_PATH, dtype=str).fillna("")
+    for col in (TITLE_COL, DESC_COL, KEY_COL):
+        if col not in df.columns:
+            sys.exit(f"Column '{col}' missing. Found: {list(df.columns)}")
+    if limit:
+        df = df.head(limit)
+
+    done = {}
+    if os.path.exists(checkpoint_path) and not redo_all:
+        with open(checkpoint_path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if "ERROR" not in rec["result"].values():
+                        done[rec["_key"]] = rec["result"]
+                except (json.JSONDecodeError, KeyError):
+                    continue
+    return df, done
+
+
+def parse_result(text):
+    """Guided decoding should make this exact, but stay tolerant."""
+    import re
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text or "", re.DOTALL)
+        if not match:
+            return None
+        try:
+            return json.loads(match.group())
+        except json.JSONDecodeError:
+            return None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="openai/gpt-oss-20b",
+                    help="HF id or local weights directory")
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--output", default=OUTPUT_PATH)
+    ap.add_argument("--checkpoint", default=CHECKPOINT_PATH)
+    ap.add_argument("--redo-all", action="store_true",
+                    help="ignore checkpoint and re-extract every row")
+    ap.add_argument("--max-model-len", type=int, default=4096)
+    ap.add_argument("--gpu-mem-util", type=float, default=0.90)
+    ap.add_argument("--max-tokens", type=int, default=700)
+    args = ap.parse_args()
+
+    from vllm import LLM, SamplingParams
+
+    df, done = load_rows(args.limit, args.checkpoint, args.redo_all)
+    todo = df[~df[KEY_COL].isin(done)] if done else df
+    print(f"rows total={len(df)}  already done={len(done)}  to extract={len(todo)}", flush=True)
+    if todo.empty:
+        print("Nothing to do.", flush=True)
+        return
+
+    prompts = [
+        EXTRACTION_PROMPT.format(title=r[TITLE_COL], description=r[DESC_COL])
+        for _, r in todo.iterrows()
+    ]
+
+    llm = LLM(
+        model=args.model,
+        max_model_len=args.max_model_len,
+        gpu_memory_utilization=args.gpu_mem_util,
+        trust_remote_code=True,
+    )
+
+    sp_kwargs = dict(temperature=0.1, max_tokens=args.max_tokens)
+    try:  # guided JSON: newer vLLM exposes this as structured_outputs
+        from vllm.sampling_params import StructuredOutputsParams
+        sp_kwargs["structured_outputs"] = StructuredOutputsParams(json=JSON_SCHEMA)
+        print("using guided JSON decoding (StructuredOutputsParams)", flush=True)
+    except ImportError:
+        try:
+            from vllm.sampling_params import GuidedDecodingParams
+            sp_kwargs["guided_decoding"] = GuidedDecodingParams(json=JSON_SCHEMA)
+            print("using guided JSON decoding (GuidedDecodingParams)", flush=True)
+        except ImportError:
+            print("guided decoding unavailable — relying on prompt + tolerant parsing",
+                  flush=True)
+
+    # Chat template matters for instruct/reasoning models; fall back to raw prompts.
+    try:
+        conversations = [[{"role": "user", "content": p}] for p in prompts]
+        outputs = llm.chat(conversations, SamplingParams(**sp_kwargs))
+    except (AttributeError, NotImplementedError):
+        outputs = llm.generate(prompts, SamplingParams(**sp_kwargs))
+
+    results, failed = dict(done), []
+    with open(args.checkpoint, "a") as ck:
+        for (_, row), out in zip(todo.iterrows(), outputs):
+            key = row[KEY_COL]
+            parsed = parse_result(out.outputs[0].text)
+            if parsed is None:
+                failed.append(key)
+                continue
+            for k in EXPECTED_KEYS:
+                parsed.setdefault(k, "")
+            results[key] = parsed
+            ck.write(json.dumps({"_key": key, "result": parsed}) + "\n")
+        ck.flush()
+
+    print(f"extracted={len(results)}  unparseable={len(failed)}", flush=True)
+    if failed:
+        print(f"  unparseable keys: {failed[:20]}", flush=True)
+
+    ordered = [results[k] for k in df[KEY_COL] if k in results]
+    if len(ordered) != len(df):
+        print(f"Partial ({len(ordered)}/{len(df)}). Checkpoint written; "
+              f"rerun to fill gaps. Excel not written.", flush=True)
+        return
+
+    out_df = df.copy()
+    for key, label in OUTPUT_COLUMN_NAMES.items():
+        out_df[label] = [r.get(key, "") for r in ordered]
+    out_df.to_excel(args.output, index=False, engine="openpyxl")
+    print(f"wrote {args.output}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
