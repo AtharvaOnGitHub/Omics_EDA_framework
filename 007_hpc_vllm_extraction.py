@@ -26,7 +26,10 @@ Notes:
 import argparse
 import json
 import os
+import subprocess
 import sys
+import threading
+import time
 
 import pandas as pd
 
@@ -114,6 +117,49 @@ JSON_SCHEMA = {
 }
 
 
+class _GpuSampler:
+    """
+    Poll nvidia-smi on a background thread during generation.
+
+    The job's nvidia-smi runs before the model loads, so it always reports 0%
+    and tells you nothing about whether the GPU was actually saturated.
+    """
+
+    def __init__(self, interval=2.0):
+        self.interval = interval
+        self._stop = threading.Event()
+        self._samples = []
+        self._thread = None
+
+    def _poll(self):
+        cmd = ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+               "--format=csv,noheader,nounits"]
+        while not self._stop.wait(self.interval):
+            try:
+                out = subprocess.run(cmd, capture_output=True, text=True,
+                                     timeout=10).stdout.strip().splitlines()[0]
+                util, mem = (int(x.strip()) for x in out.split(","))
+                self._samples.append((util, mem))
+            except Exception:
+                continue  # a failed poll must never disturb the run
+
+    def start(self):
+        self._thread = threading.Thread(target=self._poll, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+        if not self._samples:
+            return "gpu: no samples collected"
+        utils = [u for u, _ in self._samples]
+        mems = [m for _, m in self._samples]
+        return (f"gpu: util min/mean/max = "
+                f"{min(utils)}/{sum(utils) // len(utils)}/{max(utils)}%  "
+                f"mem peak = {max(mems)} MiB  (n={len(utils)} samples)")
+
+
 def load_rows(limit, checkpoint_path, redo_all):
     df = pd.read_excel(INPUT_PATH, dtype=str).fillna("")
     for col in (TITLE_COL, DESC_COL, KEY_COL):
@@ -185,9 +231,23 @@ def main():
     # reasoning is not schema-constrained, so it consumed the budget before
     # the answer. GPU tokens are free; there is no reason to be stingy.
     ap.add_argument("--max-tokens", type=int, default=2048)
-    ap.add_argument("--reasoning-effort", default="low",
+    # Not 'low'. Capping reasoning made sense against Groq's 200k tokens/day,
+    # but here generation was 69s of a 6m07s job (job 57380100) -- the rest is
+    # weight load and graph capture. Reasoning is the model's accuracy
+    # mechanism on ambiguous text, so spend it; 'high' costs minutes, not days.
+    ap.add_argument("--reasoning-effort", default="medium",
                     choices=["low", "medium", "high", "none"],
                     help="'none' omits the chat-template kwarg entirely")
+    # KV cache measured 55.36 GiB / 1.2M tokens / 294x concurrency, so these
+    # were never the binding constraint; exposed for experimentation.
+    ap.add_argument("--max-num-batched-tokens", type=int, default=None,
+                    help="per-step token budget (vLLM default 8192)")
+    ap.add_argument("--max-num-seqs", type=int, default=None,
+                    help="max concurrent sequences (vLLM default 256)")
+    ap.add_argument("--eager", action="store_true",
+                    help="skip CUDA graph capture (~90s of startup) at some decode cost")
+    ap.add_argument("--gpu-sample", action="store_true",
+                    help="sample nvidia-smi during generation and report utilisation")
     args = ap.parse_args()
 
     from vllm import LLM, SamplingParams
@@ -204,12 +264,19 @@ def main():
         for _, r in todo.iterrows()
     ]
 
-    llm = LLM(
+    llm_kwargs = dict(
         model=args.model,
         max_model_len=args.max_model_len,
         gpu_memory_utilization=args.gpu_mem_util,
         trust_remote_code=True,
     )
+    if args.max_num_batched_tokens:
+        llm_kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
+    if args.max_num_seqs:
+        llm_kwargs["max_num_seqs"] = args.max_num_seqs
+    if args.eager:
+        llm_kwargs["enforce_eager"] = True
+    llm = LLM(**llm_kwargs)
 
     sp_kwargs = dict(temperature=0.1, max_tokens=args.max_tokens)
     try:  # guided JSON: newer vLLM exposes this as structured_outputs
@@ -235,6 +302,10 @@ def main():
         # before the answer starts.
         chat_kwargs["chat_template_kwargs"] = {"reasoning_effort": args.reasoning_effort}
         print(f"reasoning_effort={args.reasoning_effort}", flush=True)
+    sampler = _GpuSampler() if args.gpu_sample else None
+    if sampler:
+        sampler.start()
+    started = time.time()
     try:
         outputs = llm.chat(conversations, sampling, **chat_kwargs)
     except TypeError:
@@ -242,6 +313,11 @@ def main():
         outputs = llm.chat(conversations, sampling)
     except (AttributeError, NotImplementedError):
         outputs = llm.generate(prompts, sampling)
+    elapsed = time.time() - started
+    if sampler:
+        print(sampler.stop(), flush=True)
+    print(f"generation: {elapsed:.0f}s for {len(prompts)} prompts "
+          f"({len(prompts) / elapsed:.1f} prompts/s)", flush=True)
 
     results, failed, truncated = dict(done), [], 0
     with open(args.checkpoint, "a") as ck:
