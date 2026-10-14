@@ -105,11 +105,18 @@ OUTPUT_COLUMN_NAMES = {
 
 TRISTATE = {"type": "string", "enum": ["Yes", "No", "Uncertain"]}
 
-# maxLength is load-bearing, not cosmetic. An unbounded {"type": "string"}
-# lets grammar-constrained decoding keep a string open indefinitely, and
-# job 57492079 found 295 rows where the model fell into emitting '…' until
-# it hit max_tokens -- the JSON could never close, so the row was lost.
-# Bounding each field forces the grammar to terminate the string.
+# maxLength is a BACKSTOP, not a cure. An unbounded {"type": "string"} lets
+# grammar-constrained decoding hold a string open indefinitely, so when the
+# model degenerated into emitting '…' (job 57492079, 295 rows) nothing forced
+# the string shut and the object never closed. The grammar permits the loop;
+# it does not cause it -- a healthy model emits the closing quote on its own.
+# So bounding these fields converts "unparseable" into "parses, with up to
+# maxLength of junk in that field", which is why degenerate_fields() below
+# exists. The underlying degeneration is likely upstream: output like
+# '"dna_seq_notes":"We t are t? ..."' is token-level gibberish rather than
+# clean repetition, which points at the MXFP4 weights running through the
+# Marlin path on sm80 rather than at sampling. Test with a bf16 model to
+# confirm or rule that out.
 _SHORT, _LONG = 120, 400
 STRING_LIMITS = {
     "scrna_seq_notes":          _LONG,
@@ -272,7 +279,10 @@ def main():
     # 700 truncated 335/914 rows mid-JSON: gpt-oss reasons first and that
     # reasoning is not schema-constrained, so it consumed the budget before
     # the answer. GPU tokens are free; there is no reason to be stingy.
-    ap.add_argument("--max-tokens", type=int, default=2048)
+    # Resolved from --reasoning-effort below when not given explicitly:
+    # reasoning is unconstrained and spends this budget before the answer
+    # starts, so 'high' needs more room than 'low'.
+    ap.add_argument("--max-tokens", type=int, default=None)
     # Not 'low'. Capping reasoning made sense against Groq's 200k tokens/day,
     # but here generation was 69s of a 6m07s job (job 57380100) -- the rest is
     # weight load and graph capture. Reasoning is the model's accuracy
@@ -290,10 +300,29 @@ def main():
                     help="skip CUDA graph capture (~90s of startup) at some decode cost")
     ap.add_argument("--gpu-sample", action="store_true",
                     help="sample nvidia-smi during generation and report utilisation")
-    ap.add_argument("--temperature", type=float, default=0.2)
+    # 0.0 = greedy = reproducible. Sampling was never the point: the loops are
+    # handled by repetition_penalty, which is a deterministic transform of the
+    # logits, so determinism and loop-resistance are not in tension here.
+    ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--repetition-penalty", type=float, default=1.05,
                     help="1.0 disables; >1 discourages the '…' loops that truncated 295 rows")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="only affects sampling when --temperature > 0")
     args = ap.parse_args()
+
+    if args.max_tokens is None:
+        args.max_tokens = {"low": 2048, "none": 2048,
+                           "medium": 2048, "high": 4096}[args.reasoning_effort]
+    if args.reasoning_effort == "high" and args.max_tokens < 4096:
+        print(f"warning: reasoning_effort=high with max_tokens={args.max_tokens}. "
+              f"Reasoning is not schema-constrained and will spend this budget "
+              f"before the JSON starts; 4096+ is safer.", flush=True)
+    if args.max_tokens >= args.max_model_len:
+        sys.exit(f"max_tokens ({args.max_tokens}) must leave room for the prompt "
+                 f"inside max_model_len ({args.max_model_len}); prompts here run "
+                 f"to ~1100 tokens.")
+    print(f"max_tokens={args.max_tokens} temperature={args.temperature} "
+          f"repetition_penalty={args.repetition_penalty}", flush=True)
 
     from vllm import LLM, SamplingParams
 
@@ -330,6 +359,7 @@ def main():
         temperature=args.temperature,
         max_tokens=args.max_tokens,
         repetition_penalty=args.repetition_penalty,
+        seed=args.seed,
     )
     try:  # guided JSON: newer vLLM exposes this as structured_outputs
         from vllm.sampling_params import StructuredOutputsParams
