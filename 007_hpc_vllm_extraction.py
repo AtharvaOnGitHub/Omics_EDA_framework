@@ -189,6 +189,27 @@ class _GpuSampler:
                 f"mem peak = {max(mems)} MiB  (n={len(utils)} samples)")
 
 
+def reasoning_template_kwargs(model, effort):
+    """
+    Translate --reasoning-effort into whatever this model's chat template wants.
+
+    'reasoning_effort' is gpt-oss-specific. Qwen3 exposes a binary thinking
+    toggle instead, so passing reasoning_effort to it silently does nothing --
+    which would look like the effort flag being ignored rather than unsupported.
+    """
+    if effort == "none":
+        return {}
+    name = os.path.basename(str(model).rstrip("/")).lower()
+    if "gpt-oss" in name or "gptoss" in name:
+        return {"reasoning_effort": effort}
+    if "qwen" in name:
+        return {"enable_thinking": True}
+    print(f"note: no known reasoning control for '{name}'; "
+          f"--reasoning-effort not applied. Use --chat-template-kwargs to set "
+          f"one explicitly.", flush=True)
+    return {}
+
+
 def degenerate_fields(result):
     """
     Names fields that look like repetition-loop output rather than an answer.
@@ -308,6 +329,10 @@ def main():
                     help="1.0 disables; >1 discourages the '…' loops that truncated 295 rows")
     ap.add_argument("--seed", type=int, default=0,
                     help="only affects sampling when --temperature > 0")
+    ap.add_argument("--chat-template-kwargs", default=None,
+                    help='JSON dict merged into the chat template kwargs, e.g. '
+                         '\'{"enable_thinking": true}\' for a model this script '
+                         'does not recognise')
     args = ap.parse_args()
 
     if args.max_tokens is None:
@@ -378,12 +403,12 @@ def main():
     sampling = SamplingParams(**sp_kwargs)
     conversations = [[{"role": "user", "content": p}] for p in prompts]
     chat_kwargs = {}
-    if args.reasoning_effort != "none":
-        # gpt-oss takes reasoning_effort through its chat template. Reasoning is
-        # not schema-constrained, so a high effort spends the token budget
-        # before the answer starts.
-        chat_kwargs["chat_template_kwargs"] = {"reasoning_effort": args.reasoning_effort}
-        print(f"reasoning_effort={args.reasoning_effort}", flush=True)
+    tmpl = reasoning_template_kwargs(args.model, args.reasoning_effort)
+    if args.chat_template_kwargs:
+        tmpl.update(json.loads(args.chat_template_kwargs))
+    if tmpl:
+        chat_kwargs["chat_template_kwargs"] = tmpl
+        print(f"chat_template_kwargs={tmpl}", flush=True)
     sampler = _GpuSampler() if args.gpu_sample else None
     if sampler:
         sampler.start()

@@ -2,12 +2,12 @@
 #SBATCH --qos=bbgpu
 # a100_80, not a100: the bare `a100` constraint resolves to a 40 GB card.
 #SBATCH --gres=gpu:a100_80:1
-#SBATCH --time=00:30:00
+#SBATCH --time=01:00:00
 #SBATCH --account=acharjea-multi-omics
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
+#SBATCH --mem=64G
 #SBATCH --job-name=omics_extract
 #SBATCH --output=logs/extract_%j.log
 
@@ -20,24 +20,29 @@
 # RUN THE SMOKE TEST FIRST. It confirms the venv, the weights and the guided
 # decoding path before you spend a full queue slot.
 #
-# WALLTIME: 30 minutes, sized from a measured run. Job 57380100 took 6m07s
-# end to end -- 2m12s imports, 1m09s weight load, 1m31s CUDA graph capture,
-# 1m09s generation. Reasoning at medium rather than low lengthens only the
-# generation part, so expect roughly 9-12 min.
+# WALLTIME: 1 hour, sized for Qwen3.8-27B rather than gpt-oss-20b. The
+# gpt-oss run (job 57380100) was 6m07s end to end: 2m12s imports, 1m09s
+# weight load, 1m31s graph capture, 1m09s generation. Qwen is bigger (~54 GB
+# bf16 against 12.8 GB mxfp4, so a longer load) and slower per token
+# (independent benchmarks put it near 53 t/s against 299 t/s single-stream),
+# so budget 20-25 min and leave headroom.
 #
-# NOT 10 MINUTES, THOUGH. This script sends all 914 prompts as a single
-# llm.chat() and checkpoints after it returns, so SIGKILL at the walltime
-# loses the whole run rather than part of it. 30 min is ~3x the expectation:
-# still small enough to backfill into gaps the 2-day training jobs leave,
-# but with enough slack that a slow node or 'high' reasoning cannot truncate
-# the run. Do not trim this to the measured time.
+# DO NOT TRIM THIS TO THE MEASURED TIME. All 914 prompts go through a single
+# llm.chat() and the checkpoint is written after it returns, so SIGKILL at
+# the walltime loses the entire run rather than its tail. Back on gpt-oss,
+# 30 min is enough.
 #
-# 8 CORES / 32 G. The a100_80 nodes are 4 GPUs over 72 cores and 512 GB, so
-# one GPU's share is 18 cores and 128 GB -- this asks well under it, which is
-# what lets the scheduler slot the job alongside three other single-GPU jobs.
-# Was 16/64G, which was arbitrary: vLLM is GPU-bound here, the cores only
-# matter for tokenisation and weight load, and the checkpoint is 12.82 GiB
-# against 32 G of host memory.
+# 8 CORES / 64 G. The a100_80 nodes are 4 GPUs over 72 cores and 512 GB, so
+# one GPU's share is 18 cores and 128 GB -- this stays under it, which lets
+# the scheduler co-locate the job with three other single-GPU jobs. Memory
+# went 32 G -> 64 G for Qwen's larger checkpoint; the work is GPU-bound and
+# the cores only serve tokenisation and weight load.
+#
+# GPU MEMORY. Qwen at bf16 is ~54 GB of the 80 GB card, so at
+# --gpu-mem-util 0.90 roughly 18 GB is left for KV cache, against 55 GB with
+# gpt-oss. Still ample for 914 requests at 8192 context, but if vLLM reports
+# a KV cache too small to run, lower --max-model-len before touching
+# --gpu-mem-util.
 #
 # ONE-TIME SETUP, ON A LOGIN NODE (compute nodes have no outbound network):
 # see the SETUP block below. Both the venv and the weights must exist before
@@ -46,7 +51,8 @@
 set -euo pipefail
 
 VENV=/rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm
-MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
+# Override per run:  MODEL=/path/to/other/weights sbatch 007_hpc_extraction.sh
+MODEL_DIR="${MODEL:-/rds/projects/a/acharjea-multi-omics/Atharva/models/Qwen3.8-27B}"
 
 # ---------------------------------------------------------------------------
 # SETUP (run these by hand on a login node, once):
@@ -63,8 +69,13 @@ MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 #   pip install vllm pandas openpyxl        # pulls its own torch; see below
 #
 #   export HF_HOME=/rds/projects/a/acharjea-multi-omics/Atharva/hf-cache
-#   huggingface-cli download openai/gpt-oss-20b \
-#       --local-dir /rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
+#   huggingface-cli download Qwen/Qwen3.8-27B \
+#       --local-dir /rds/projects/a/acharjea-multi-omics/Atharva/models/Qwen3.8-27B
+#
+#   # ~54 GB at bf16. Check the repo id against the model card and confirm
+#   # quota first: df -h /rds/projects/a/acharjea-multi-omics
+#   # gpt-oss-20b is already staged if you want to compare:
+#   #   MODEL=.../models/gpt-oss-20b sbatch 007_hpc_extraction.sh --limit 50
 #
 # WHY NOT THE PyTorch MODULE. Tried, and it cannot work. vLLM ships
 # precompiled CUDA extensions (_C, _moe_C) linked against the PyPI torch
