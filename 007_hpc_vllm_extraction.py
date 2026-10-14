@@ -104,12 +104,34 @@ OUTPUT_COLUMN_NAMES = {
 }
 
 TRISTATE = {"type": "string", "enum": ["Yes", "No", "Uncertain"]}
+
+# maxLength is load-bearing, not cosmetic. An unbounded {"type": "string"}
+# lets grammar-constrained decoding keep a string open indefinitely, and
+# job 57492079 found 295 rows where the model fell into emitting '…' until
+# it hit max_tokens -- the JSON could never close, so the row was lost.
+# Bounding each field forces the grammar to terminate the string.
+_SHORT, _LONG = 120, 400
+STRING_LIMITS = {
+    "scrna_seq_notes":          _LONG,
+    "dna_seq_notes":            _LONG,
+    "other_nonbulk_data_types": _LONG,
+    "other_nonbulk_notes":      _LONG,
+    "organism":                 _SHORT,
+    "tissue_type":              _SHORT,
+    "tissue_location":          _SHORT,
+    "cell_types":               _LONG,
+    "tissue_notes":             _LONG,
+    "multimorbidities":         _LONG,
+    "age":                      _SHORT,
+}
+_ENUM_KEYS = {"contains_scrna_seq", "contains_dna_seq",
+              "contains_other_nonbulk_data", "includes_infants"}
+
 JSON_SCHEMA = {
     "type": "object",
     "properties": {
-        k: (TRISTATE if k in {"contains_scrna_seq", "contains_dna_seq",
-                              "contains_other_nonbulk_data", "includes_infants"}
-            else {"type": "string"})
+        k: (TRISTATE if k in _ENUM_KEYS
+            else {"type": "string", "maxLength": STRING_LIMITS.get(k, _LONG)})
         for k in EXPECTED_KEYS
     },
     "required": EXPECTED_KEYS,
@@ -158,6 +180,26 @@ class _GpuSampler:
         return (f"gpu: util min/mean/max = "
                 f"{min(utils)}/{sum(utils) // len(utils)}/{max(utils)}%  "
                 f"mem peak = {max(mems)} MiB  (n={len(utils)} samples)")
+
+
+def degenerate_fields(result):
+    """
+    Names fields that look like repetition-loop output rather than an answer.
+
+    A row can parse cleanly and still carry garbage: job 57492079 produced
+    '"dna_seq_notes":"We t are t? ..."' followed by a run of '…', so the
+    failure is not confined to the rows that failed to parse.
+    """
+    import re
+    run_of_same = re.compile(r"(.)\1{9,}")        # 10+ identical chars
+    filler = re.compile(r"[….]{6,}")              # ellipsis / dot runs
+    bad = []
+    for key, value in result.items():
+        if not isinstance(value, str) or not value:
+            continue
+        if run_of_same.search(value) or filler.search(value):
+            bad.append(key)
+    return bad
 
 
 def load_rows(limit, checkpoint_path, redo_all):
@@ -248,6 +290,9 @@ def main():
                     help="skip CUDA graph capture (~90s of startup) at some decode cost")
     ap.add_argument("--gpu-sample", action="store_true",
                     help="sample nvidia-smi during generation and report utilisation")
+    ap.add_argument("--temperature", type=float, default=0.2)
+    ap.add_argument("--repetition-penalty", type=float, default=1.05,
+                    help="1.0 disables; >1 discourages the '…' loops that truncated 295 rows")
     args = ap.parse_args()
 
     from vllm import LLM, SamplingParams
@@ -278,7 +323,14 @@ def main():
         llm_kwargs["enforce_eager"] = True
     llm = LLM(**llm_kwargs)
 
-    sp_kwargs = dict(temperature=0.1, max_tokens=args.max_tokens)
+    # repetition_penalty as a second line of defence behind the schema's
+    # maxLength: temperature 0.1 under a permissive grammar is exactly the
+    # regime where a model loops on one token, which is what cost 295 rows.
+    sp_kwargs = dict(
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+        repetition_penalty=args.repetition_penalty,
+    )
     try:  # guided JSON: newer vLLM exposes this as structured_outputs
         from vllm.sampling_params import StructuredOutputsParams
         sp_kwargs["structured_outputs"] = StructuredOutputsParams(json=JSON_SCHEMA)
@@ -320,6 +372,7 @@ def main():
           f"({len(prompts) / elapsed:.1f} prompts/s)", flush=True)
 
     results, failed, truncated = dict(done), [], 0
+    suspect = []
     with open(args.checkpoint, "a") as ck:
         for (_, row), out in zip(todo.iterrows(), outputs):
             key = row[KEY_COL]
@@ -332,11 +385,21 @@ def main():
                 continue
             for k in EXPECTED_KEYS:
                 parsed.setdefault(k, "")
+            bad = degenerate_fields(parsed)
+            if bad:
+                suspect.append((key, bad))
             results[key] = parsed
-            ck.write(json.dumps({"_key": key, "result": parsed}) + "\n")
+            ck.write(json.dumps({"_key": key, "result": parsed,
+                                 "_effort": args.reasoning_effort}) + "\n")
         ck.flush()
 
-    print(f"extracted={len(results)}  unparseable={len(failed)}", flush=True)
+    print(f"extracted={len(results)}  unparseable={len(failed)}  "
+          f"degenerate_text={len(suspect)}", flush=True)
+    if suspect:
+        print("  rows that parsed but contain repetition-loop text "
+              "(check these before trusting the notes columns):", flush=True)
+        for key, fields in suspect[:10]:
+            print(f"    {key}: {fields}", flush=True)
     if failed:
         print(f"  hit max_tokens: {truncated}/{len(failed)} of the failures", flush=True)
         print(f"  unparseable keys: {[k for k, _, _ in failed[:20]]}", flush=True)
