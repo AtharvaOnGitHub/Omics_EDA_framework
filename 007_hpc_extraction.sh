@@ -2,12 +2,12 @@
 #SBATCH --qos=bbgpu
 # a100_80, not a100: the bare `a100` constraint resolves to a 40 GB card.
 #SBATCH --gres=gpu:a100_80:1
-#SBATCH --time=02:00:00
+#SBATCH --time=00:30:00
 #SBATCH --account=acharjea-multi-omics
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=64G
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
 #SBATCH --job-name=omics_extract
 #SBATCH --output=logs/extract_%j.log
 
@@ -20,15 +20,24 @@
 # RUN THE SMOKE TEST FIRST. It confirms the venv, the weights and the guided
 # decoding path before you spend a full queue slot.
 #
-# WALLTIME: two hours, not two days. Generation is only ~370k output tokens
-# over 914 prompts, which an a100_80 clears in minutes under continuous
-# batching; the cost is dominated by loading weights. A short walltime also
-# backfills far sooner than the 2-day training jobs in this project.
+# WALLTIME: 30 minutes, sized from a measured run. Job 57380100 took 6m07s
+# end to end -- 2m12s imports, 1m09s weight load, 1m31s CUDA graph capture,
+# 1m09s generation. Reasoning at medium rather than low lengthens only the
+# generation part, so expect roughly 9-12 min.
 #
-# 16 CORES / 64 G. The a100_80 nodes are 4 GPUs over 72 cores and 512 GB, so
-# one GPU's share is 18 cores and 128 GB. Staying under the share lets the
-# scheduler co-locate this with three other single-GPU jobs. vLLM is
-# GPU-bound here — the cores only matter for tokenisation and weight load.
+# NOT 10 MINUTES, THOUGH. This script sends all 914 prompts as a single
+# llm.chat() and checkpoints after it returns, so SIGKILL at the walltime
+# loses the whole run rather than part of it. 30 min is ~3x the expectation:
+# still small enough to backfill into gaps the 2-day training jobs leave,
+# but with enough slack that a slow node or 'high' reasoning cannot truncate
+# the run. Do not trim this to the measured time.
+#
+# 8 CORES / 32 G. The a100_80 nodes are 4 GPUs over 72 cores and 512 GB, so
+# one GPU's share is 18 cores and 128 GB -- this asks well under it, which is
+# what lets the scheduler slot the job alongside three other single-GPU jobs.
+# Was 16/64G, which was arbitrary: vLLM is GPU-bound here, the cores only
+# matter for tokenisation and weight load, and the checkpoint is 12.82 GiB
+# against 32 G of host memory.
 #
 # ONE-TIME SETUP, ON A LOGIN NODE (compute nodes have no outbound network):
 # see the SETUP block below. Both the venv and the weights must exist before
