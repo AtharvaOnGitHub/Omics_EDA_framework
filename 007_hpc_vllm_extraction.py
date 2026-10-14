@@ -139,18 +139,35 @@ def load_rows(limit, checkpoint_path, redo_all):
 
 
 def parse_result(text):
-    """Guided decoding should make this exact, but stay tolerant."""
-    import re
+    """
+    Return the last complete JSON object in `text`, or None.
+
+    gpt-oss reasons before answering and vLLM's structured-output config
+    reports enable_in_reasoning=False, so the reasoning prose is NOT
+    schema-constrained and arrives ahead of the JSON. A greedy '\\{.*\\}'
+    spans from a brace in the reasoning to the last brace in the answer and
+    parses as nothing, so scan for genuine objects and prefer the final one.
+    """
+    if not text:
+        return None
+    text = text.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text or "", re.DOTALL)
-        if not match:
-            return None
+        pass
+
+    decoder = json.JSONDecoder()
+    best = None
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
         try:
-            return json.loads(match.group())
+            obj, _ = decoder.raw_decode(text[i:])
         except json.JSONDecodeError:
-            return None
+            continue
+        if isinstance(obj, dict) and any(k in obj for k in EXPECTED_KEYS):
+            best = obj
+    return best
 
 
 def main():
@@ -162,9 +179,15 @@ def main():
     ap.add_argument("--checkpoint", default=CHECKPOINT_PATH)
     ap.add_argument("--redo-all", action="store_true",
                     help="ignore checkpoint and re-extract every row")
-    ap.add_argument("--max-model-len", type=int, default=4096)
+    ap.add_argument("--max-model-len", type=int, default=8192)
     ap.add_argument("--gpu-mem-util", type=float, default=0.90)
-    ap.add_argument("--max-tokens", type=int, default=700)
+    # 700 truncated 335/914 rows mid-JSON: gpt-oss reasons first and that
+    # reasoning is not schema-constrained, so it consumed the budget before
+    # the answer. GPU tokens are free; there is no reason to be stingy.
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--reasoning-effort", default="low",
+                    choices=["low", "medium", "high", "none"],
+                    help="'none' omits the chat-template kwarg entirely")
     args = ap.parse_args()
 
     from vllm import LLM, SamplingParams
@@ -203,19 +226,33 @@ def main():
                   flush=True)
 
     # Chat template matters for instruct/reasoning models; fall back to raw prompts.
+    sampling = SamplingParams(**sp_kwargs)
+    conversations = [[{"role": "user", "content": p}] for p in prompts]
+    chat_kwargs = {}
+    if args.reasoning_effort != "none":
+        # gpt-oss takes reasoning_effort through its chat template. Reasoning is
+        # not schema-constrained, so a high effort spends the token budget
+        # before the answer starts.
+        chat_kwargs["chat_template_kwargs"] = {"reasoning_effort": args.reasoning_effort}
+        print(f"reasoning_effort={args.reasoning_effort}", flush=True)
     try:
-        conversations = [[{"role": "user", "content": p}] for p in prompts]
-        outputs = llm.chat(conversations, SamplingParams(**sp_kwargs))
+        outputs = llm.chat(conversations, sampling, **chat_kwargs)
+    except TypeError:
+        print("chat_template_kwargs unsupported — retrying without it", flush=True)
+        outputs = llm.chat(conversations, sampling)
     except (AttributeError, NotImplementedError):
-        outputs = llm.generate(prompts, SamplingParams(**sp_kwargs))
+        outputs = llm.generate(prompts, sampling)
 
-    results, failed = dict(done), []
+    results, failed, truncated = dict(done), [], 0
     with open(args.checkpoint, "a") as ck:
         for (_, row), out in zip(todo.iterrows(), outputs):
             key = row[KEY_COL]
-            parsed = parse_result(out.outputs[0].text)
+            completion = out.outputs[0]
+            parsed = parse_result(completion.text)
             if parsed is None:
-                failed.append(key)
+                failed.append((key, completion.finish_reason, completion.text))
+                if completion.finish_reason == "length":
+                    truncated += 1
                 continue
             for k in EXPECTED_KEYS:
                 parsed.setdefault(k, "")
@@ -225,7 +262,14 @@ def main():
 
     print(f"extracted={len(results)}  unparseable={len(failed)}", flush=True)
     if failed:
-        print(f"  unparseable keys: {failed[:20]}", flush=True)
+        print(f"  hit max_tokens: {truncated}/{len(failed)} of the failures", flush=True)
+        print(f"  unparseable keys: {[k for k, _, _ in failed[:20]]}", flush=True)
+        # Without a sample, a rerun is guesswork. Show the tail, where a
+        # truncated object ends.
+        for key, reason, text in failed[:3]:
+            tail = (text or "")[-300:].replace("\n", " ")
+            print(f"  --- {key} finish_reason={reason} len={len(text or '')}\n"
+                  f"      tail: {tail}", flush=True)
 
     ordered = [results[k] for k in df[KEY_COL] if k in results]
     if len(ordered) != len(df):
