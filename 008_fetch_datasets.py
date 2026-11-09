@@ -147,6 +147,39 @@ def _listify(x: Any) -> List[str]:
 def _flag_single_cell(*texts: str) -> bool:
     return any(bool(SC_PATTERN.search(t)) for t in texts if t)
 
+# Generic modifiers that carry no disease signal. Dropping them is what makes
+# "primary sclerosing cholangitis" match a record labelled only "sclerosing
+# cholangitis" or "cholangitis".
+_GENERIC_TERMS = {
+    "primary", "secondary", "acute", "chronic", "idiopathic", "familial",
+    "disease", "disorder", "syndrome", "the", "and", "of",
+}
+
+
+def _disease_tokens(query: str) -> List[str]:
+    words = re.findall(r"[a-z0-9]+", (query or "").lower())
+    return [w for w in words if len(w) >= 5 and w not in _GENERIC_TERMS]
+
+
+def _disease_match(query: str, *texts: str) -> bool:
+    """
+    Recall-first disease match: true if the full phrase appears, or if ANY
+    distinctive token does.
+
+    Deliberately loose. An exact-phrase test against a curated repository
+    returns nothing for a rare disease -- CELLxGENE found 0 PSC datasets on
+    `query in blob` -- and the LLM annotation stage downstream is what
+    separates primary from secondary. Over-collecting here is cheap; a
+    dataset never retrieved is invisible.
+    """
+    blob = " ".join(t.lower() for t in texts if t)
+    if not blob:
+        return False
+    if (query or "").lower().strip() in blob:
+        return True
+    return any(tok in blob for tok in _disease_tokens(query))
+
+
 def _get(url: str, params: Optional[Dict] = None, **kw) -> requests.Response:
     headers = kw.pop("headers", {})
     headers.setdefault("User-Agent", USER_AGENT)
@@ -401,23 +434,19 @@ def _geo_omics(gdstype: str) -> str:
     return "Transcriptomics"
 
 # 3. BioStudies
-def fetch_biostudies(query: str = DISEASE_QUERY, page_size: int = 100, enrich: bool = True) -> List[DatasetRecord]:
+def fetch_biostudies(query: str = DISEASE_QUERY, page_size: int = 100, enrich: bool = True,
+                     max_records: int = 2000) -> List[DatasetRecord]:
     base = "https://www.ebi.ac.uk/biostudies/api/v1/arrayexpress/search"
     out: List[DatasetRecord] = []
     page = 1
     total_hits: Optional[int] = None
-
-    rtime_from = f"{MIN_YEAR}-01-01"
-    rtime_to = f"{THIS_YEAR}-12-31"
+    skipped = 0
 
     while True:
-        params = {
-            "query": query,
-            "pageSize": page_size,
-            "page": page,
-            "rTimeFrom": rtime_from,
-            "rTimeTo": rtime_to,
-        }
+        # No date parameters. filter_by_year applies the publication-date cut
+        # client-side, so dropping them loses nothing and removes a server-side
+        # filter whose parameter names could drift.
+        params = {"query": query, "pageSize": page_size, "page": page}
         try:
             r = _get(base, params=params)
             r.raise_for_status()
@@ -427,11 +456,14 @@ def fetch_biostudies(query: str = DISEASE_QUERY, page_size: int = 100, enrich: b
             break
 
         hits = data.get("hits") or []
+        # Log the count BEFORE breaking on empty hits: the old order meant an
+        # empty first page produced neither a count nor an error, which is how
+        # a DNS failure got mistaken for "this source has no data".
+        if page == 1:
+            total_hits = data.get("totalHits")
+            log.info("BioStudies reports %s hit(s) for '%s'", total_hits, query)
         if not hits:
             break
-        if total_hits is None:
-            total_hits = data.get("totalHits", 0)
-            log.info("BioStudies (ArrayExpress) reports %s hits for '%s' (%d-%d)", total_hits, query, MIN_YEAR, THIS_YEAR)
 
         for h in hits:
             acc = h.get("accession") or ""
@@ -446,12 +478,26 @@ def fetch_biostudies(query: str = DISEASE_QUERY, page_size: int = 100, enrich: b
                 data_url=f"https://www.ebi.ac.uk/biostudies/arrayexpress/studies/{acc}",
                 raw_keywords=author, is_single_cell=_flag_single_cell(title, content), omics_type=_guess_omics(title, content),
             )
-            out.append(rec)
+            # Disease filter only. BioStudies expands the query through EFO --
+            # a PSC search reports ~4,500 hits and pulls in acute cholangitis,
+            # cholecystitis and unrelated liver studies -- so match on the
+            # disease tokens. Recall-first: any distinctive token is enough.
+            if _disease_match(query, title, content):
+                out.append(rec)
+            else:
+                skipped += 1
 
         page += 1
-        if total_hits is not None and len(out) >= total_hits:
+        if total_hits is not None and (page - 1) * page_size >= total_hits:
+            break
+        if len(out) >= max_records:
+            log.warning("BioStudies: stopping at %d records (--max-records). "
+                        "The unscoped endpoint expands queries via EFO and can "
+                        "report six-figure hit counts.", len(out))
             break
         time.sleep(REQUEST_SLEEP)
+
+    log.info("BioStudies: kept %d, dropped %d on disease match", len(out), skipped)
 
     if enrich and out:
         log.info("Enriching %d BioStudies records with study detail...", len(out))
@@ -613,8 +659,6 @@ def fetch_cellxgene(query: str = DISEASE_QUERY) -> List[DatasetRecord]:
             pub_date = ds.get("published_at") or coll.get("published_at") or ""
             doi = coll.get("doi") or ""
 
-            blob = f"{coll_blob} {title.lower()} {diseases.lower()} {tissues.lower()}"
-            
             rec = DatasetRecord(
                 source_db="CELLxGENE", repository="cellxgene", accession=ds.get("dataset_id", "") or ds.get("id", ""),
                 title=title or coll_name, description=coll_desc, omics_type="Transcriptomics", assay_type=assays,
@@ -623,7 +667,9 @@ def fetch_cellxgene(query: str = DISEASE_QUERY) -> List[DatasetRecord]:
                 data_url=f"https://cellxgene.cziscience.com/collections/{coll_id}", raw_keywords=doi,
             )
             
-            if q in blob:
+            # Disease only. Tissue is recorded on the record but never gates
+            # inclusion: filtering is disease, publication date and assay type.
+            if _disease_match(query, coll_blob, title, diseases):
                 out.append(rec)
                 matched += 1
             else:
@@ -821,11 +867,12 @@ COL_ORDER = [
 ]
 
 
-def run(query: str, sources: List[str], min_year: int) -> Tuple[pd.DataFrame, pd.DataFrame]:
+def run(query: str, sources: List[str], min_year: int,
+        max_records: int = 2000) -> Tuple[pd.DataFrame, pd.DataFrame]:
     fetchers = {
         "geo":        lambda: fetch_geo(query),
         "omicsdi":    lambda: fetch_omicsdi(query),
-        "biostudies": lambda: fetch_biostudies(query),
+        "biostudies": lambda: fetch_biostudies(query, max_records=max_records),
         "cellxgene":  lambda: fetch_cellxgene(query),
         "hca":        lambda: fetch_hca(query),
     }
@@ -892,6 +939,10 @@ def main() -> None:
     ap.add_argument("--slug", default=None,
                     help="output filename prefix (default: slugified --disease)")
     ap.add_argument("--outdir", default=".")
+    ap.add_argument("--max-records", type=int, default=2000,
+                    help="per-source cap for BioStudies, whose unscoped "
+                         "endpoint expands queries via EFO and can report "
+                         "six-figure hit counts")
     args = ap.parse_args()
 
     if args.sources.strip().lower() == "all":
@@ -917,7 +968,7 @@ def main() -> None:
     if GEO_TERM:
         log.info("GEO term override: %s", GEO_TERM)
 
-    df, df_deleted = run(DISEASE_QUERY, sources, MIN_YEAR)
+    df, df_deleted = run(DISEASE_QUERY, sources, MIN_YEAR, args.max_records)
 
     base = outdir / f"{slug}_datasets"
     df.to_csv(f"{base}.csv", index=False)
