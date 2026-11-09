@@ -183,7 +183,11 @@ def fetch_omicsdi(query: str = DISEASE_QUERY, page_size: int = 100) -> List[Data
     total = None
 
     while True:
-        params = {"query": query, "size": page_size, "start": page, "sortfield": "publication_date", "order": "descending"}
+        # start is a RECORD OFFSET, not a page index. Passing `page` asked for
+        # records 1..100 on the second pass instead of 100..200, so the pages
+        # overlapped by 99 and the dedup below collapsed them: a PSC search
+        # reporting 181 hits returned exactly 100 records.
+        params = {"query": query, "size": page_size, "start": page * page_size, "sortfield": "publication_date", "order": "descending"}
         try:
             r = _get(base, params=params)
             r.raise_for_status()
