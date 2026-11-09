@@ -11,9 +11,13 @@ difference is that every row is submitted as one batch rather than one HTTP
 request at a time, which removes the rate-limit problem entirely.
 
 Usage (on a GPU node):
-    python 007_hpc_vllm_extraction.py --model openai/gpt-oss-20b
-    python 007_hpc_vllm_extraction.py --limit 20          # smoke test
-    python 007_hpc_vllm_extraction.py --model /path/to/local/weights
+    python 007_hpc_vllm_extraction.py psc_datasets.xlsx
+    python 007_hpc_vllm_extraction.py psc_datasets.xlsx --limit 20   # smoke test
+    python 007_hpc_vllm_extraction.py psc_datasets.xlsx --model /path/to/weights
+
+The input table is a required positional argument. Output and checkpoint
+default to <input stem>_agented.xlsx and <input stem>_agented_checkpoint.jsonl,
+so two diseases cannot overwrite each other.
 
 Notes:
   * --model may be a HuggingFace id (needs network) or a local directory.
@@ -34,9 +38,6 @@ import time
 import pandas as pd
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# --input drives the other two unless they are given explicitly, so a new
-# disease needs one flag rather than three consistent paths.
-DEFAULT_INPUT = os.path.join(BASE_DIR, "hypertension_datasets.xlsx")
 
 TITLE_COL, DESC_COL, KEY_COL = "title", "description", "accession"
 
@@ -291,8 +292,11 @@ def main():
     ap.add_argument("--model", default="openai/gpt-oss-20b",
                     help="HF id or local weights directory")
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--input", default=DEFAULT_INPUT,
-                    help="dataset table from 008_fetch_datasets.py")
+    # Positional and required. It was an option with a hypertension default,
+    # and two PSC jobs silently annotated hypertension instead because the
+    # default was reachable. There is no correct guess for which disease to
+    # annotate, so there is no default.
+    ap.add_argument("input", help="dataset table from 008_fetch_datasets.py")
     ap.add_argument("--output", default=None,
                     help="default: <input stem>_agented.xlsx")
     ap.add_argument("--checkpoint", default=None,

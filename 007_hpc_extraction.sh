@@ -10,28 +10,17 @@
 #SBATCH --mem=64G
 #SBATCH --job-name=omics_extract
 #SBATCH --output=logs/extract_%j.log
-# Without this, a site default of --export=NONE strips the submitting shell's
-# environment and INPUT=/MODEL=/LIMIT= silently do nothing: jobs 61299710 and
-# 61303311 both re-ran hypertension when INPUT=psc_datasets.xlsx was set.
-#SBATCH --export=ALL
 
 # Batched LLM metadata annotation over a dataset table from
-# 008_fetch_datasets.py. Defaults to hypertension_datasets.xlsx.
+# 008_fetch_datasets.py.
 #
-# PREFER THE ARGUMENT FORM. Anything after the script name is passed straight
-# through to the Python entrypoint, so it cannot be lost to Slurm's
-# environment handling:
+#   sbatch 007_hpc_extraction.sh psc_datasets.xlsx --redo-all
+#   sbatch 007_hpc_extraction.sh psc_datasets.xlsx --redo-all --limit 20
+#   sbatch 007_hpc_extraction.sh hypertension_datasets.xlsx --redo-all
 #
-#   sbatch 007_hpc_extraction.sh --redo-all --input psc_datasets.xlsx
-#   sbatch 007_hpc_extraction.sh --redo-all --input psc_datasets.xlsx --limit 20
-#   sbatch 007_hpc_extraction.sh --redo-all                 # hypertension default
-#
-# INPUT=/LIMIT=/MODEL= still work, now that --export=ALL is set above, but the
-# argument form is the one to trust.
-#
-# Output and checkpoint are derived from the input, so two diseases cannot
-# overwrite each other's results. The log echoes all three paths -- check them
-# before assuming the job annotated what you meant.
+# The table is the first argument; everything after it is forwarded to the
+# Python entrypoint unchanged. Output and checkpoint are derived from it, so
+# two diseases cannot overwrite each other's results.
 #
 # RUN THE SMOKE TEST FIRST. It confirms the venv, the weights and the guided
 # decoding path before you spend a full queue slot.
@@ -67,8 +56,17 @@
 set -euo pipefail
 
 VENV=/rds/projects/a/acharjea-multi-omics/Atharva/envs/vllm
-# Override per run:  MODEL=/path/to/other/weights sbatch 007_hpc_extraction.sh
-MODEL_DIR="${MODEL:-/rds/projects/a/acharjea-multi-omics/Atharva/models/Qwen3.8-27B}"
+# To use different weights, pass --model /path as a trailing argument: it is
+# forwarded to the Python entrypoint and overrides this.
+MODEL_DIR=/rds/projects/a/acharjea-multi-omics/Atharva/models/Qwen3.8-27B
+
+INPUT_TABLE="${1:-}"
+if [ -z "${INPUT_TABLE}" ]; then
+    echo "usage: sbatch 007_hpc_extraction.sh <datasets.xlsx> [extra args]" >&2
+    echo "  e.g. sbatch 007_hpc_extraction.sh psc_datasets.xlsx --redo-all" >&2
+    exit 2
+fi
+shift
 
 # ---------------------------------------------------------------------------
 # SETUP (run these by hand on a login node, once):
@@ -91,7 +89,8 @@ MODEL_DIR="${MODEL:-/rds/projects/a/acharjea-multi-omics/Atharva/models/Qwen3.8-
 #   # ~54 GB at bf16. Check the repo id against the model card and confirm
 #   # quota first: df -h /rds/projects/a/acharjea-multi-omics
 #   # gpt-oss-20b is already staged if you want to compare:
-#   #   MODEL=.../models/gpt-oss-20b sbatch 007_hpc_extraction.sh --limit 50
+#   #   sbatch 007_hpc_extraction.sh psc_datasets.xlsx --limit 50 \
+#   #       --model /rds/projects/a/acharjea-multi-omics/Atharva/models/gpt-oss-20b
 #
 # WHY NOT THE PyTorch MODULE. Tried, and it cannot work. vLLM ships
 # precompiled CUDA extensions (_C, _moe_C) linked against the PyPI torch
@@ -165,6 +164,12 @@ if [ ! -f 007_hpc_vllm_extraction.py ]; then
     exit 2
 fi
 
+if [ ! -f "${INPUT_TABLE}" ]; then
+    echo "Input table not found: ${INPUT_TABLE} (cwd $(pwd))" >&2
+    echo "Run 008_fetch_datasets.py first." >&2
+    exit 2
+fi
+
 nvidia-smi
 echo ""
 # One line of provenance. If torch is ever not 2.7.1, or vllm not 0.10.1.1,
@@ -184,16 +189,14 @@ except Exception as e:
 PY
 echo ""
 echo "model=${MODEL_DIR}"
-echo "rows=$( [ -n "${LIMIT:-}" ] && echo "first ${LIMIT}" || echo "all" )"
-echo "INPUT env=${INPUT:-<unset>}   args=$*"
+echo "table=${INPUT_TABLE}"
+echo "forwarded args=$*"
 echo ""
 
-python -u 007_hpc_vllm_extraction.py \
+python -u 007_hpc_vllm_extraction.py "${INPUT_TABLE}" \
     --model "${MODEL_DIR}" \
     --max-model-len 4096 \
     --gpu-mem-util 0.90 \
-    ${INPUT:+--input "${INPUT}"} \
-    ${LIMIT:+--limit "${LIMIT}"} \
     "$@"
 
 echo ""
