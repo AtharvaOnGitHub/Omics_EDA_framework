@@ -34,9 +34,9 @@ import time
 import pandas as pd
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-INPUT_PATH = os.path.join(BASE_DIR, "hypertension_datasets.xlsx")
-OUTPUT_PATH = os.path.join(BASE_DIR, "hypertension_datasets_agented.xlsx")
-CHECKPOINT_PATH = os.path.join(BASE_DIR, "hypertension_agented_checkpoint.jsonl")
+# --input drives the other two unless they are given explicitly, so a new
+# disease needs one flag rather than three consistent paths.
+DEFAULT_INPUT = os.path.join(BASE_DIR, "hypertension_datasets.xlsx")
 
 TITLE_COL, DESC_COL, KEY_COL = "title", "description", "accession"
 
@@ -230,8 +230,8 @@ def degenerate_fields(result):
     return bad
 
 
-def load_rows(limit, checkpoint_path, redo_all):
-    df = pd.read_excel(INPUT_PATH, dtype=str).fillna("")
+def load_rows(input_path, limit, checkpoint_path, redo_all):
+    df = pd.read_excel(input_path, dtype=str).fillna("")
     for col in (TITLE_COL, DESC_COL, KEY_COL):
         if col not in df.columns:
             sys.exit(f"Column '{col}' missing. Found: {list(df.columns)}")
@@ -291,8 +291,12 @@ def main():
     ap.add_argument("--model", default="openai/gpt-oss-20b",
                     help="HF id or local weights directory")
     ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--output", default=OUTPUT_PATH)
-    ap.add_argument("--checkpoint", default=CHECKPOINT_PATH)
+    ap.add_argument("--input", default=DEFAULT_INPUT,
+                    help="dataset table from 008_fetch_datasets.py")
+    ap.add_argument("--output", default=None,
+                    help="default: <input stem>_agented.xlsx")
+    ap.add_argument("--checkpoint", default=None,
+                    help="default: <input stem>_agented_checkpoint.jsonl")
     ap.add_argument("--redo-all", action="store_true",
                     help="ignore checkpoint and re-extract every row")
     ap.add_argument("--max-model-len", type=int, default=8192)
@@ -335,6 +339,19 @@ def main():
                          'does not recognise')
     args = ap.parse_args()
 
+    # Derive the output and checkpoint from the input so a second disease
+    # cannot silently overwrite the first one's results.
+    stem = args.input[:-5] if args.input.endswith(".xlsx") else args.input
+    if args.output is None:
+        args.output = f"{stem}_agented.xlsx"
+    if args.checkpoint is None:
+        args.checkpoint = f"{stem}_agented_checkpoint.jsonl"
+    if not os.path.exists(args.input):
+        sys.exit(f"Input not found: {args.input}\n"
+                 f"Run 008_fetch_datasets.py first, or pass --input.")
+    print(f"input={args.input}\noutput={args.output}\ncheckpoint={args.checkpoint}",
+          flush=True)
+
     if args.max_tokens is None:
         args.max_tokens = {"low": 2048, "none": 2048,
                            "medium": 2048, "high": 4096}[args.reasoning_effort]
@@ -351,7 +368,7 @@ def main():
 
     from vllm import LLM, SamplingParams
 
-    df, done = load_rows(args.limit, args.checkpoint, args.redo_all)
+    df, done = load_rows(args.input, args.limit, args.checkpoint, args.redo_all)
     todo = df[~df[KEY_COL].isin(done)] if done else df
     print(f"rows total={len(df)}  already done={len(done)}  to extract={len(todo)}", flush=True)
     if todo.empty:

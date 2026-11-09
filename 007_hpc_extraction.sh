@@ -11,11 +11,15 @@
 #SBATCH --job-name=omics_extract
 #SBATCH --output=logs/extract_%j.log
 
-# Batched LLM metadata extraction over hypertension_datasets.xlsx.
+# Batched LLM metadata annotation over a dataset table from
+# 008_fetch_datasets.py. Defaults to hypertension_datasets.xlsx.
 #
-#   sbatch 007_hpc_extraction.sh              # all 914 rows, reusing checkpoint
-#   sbatch 007_hpc_extraction.sh --redo-all   # re-extract all 914 (recommended)
-#   LIMIT=20 sbatch 007_hpc_extraction.sh     # smoke test first
+#   sbatch 007_hpc_extraction.sh --redo-all                 # hypertension
+#   INPUT=psc_datasets.xlsx sbatch 007_hpc_extraction.sh --redo-all
+#   LIMIT=20 sbatch 007_hpc_extraction.sh --redo-all        # smoke test first
+#
+# Output and checkpoint are derived from INPUT, so two diseases cannot
+# overwrite each other's results.
 #
 # RUN THE SMOKE TEST FIRST. It confirms the venv, the weights and the guided
 # decoding path before you spend a full queue slot.
@@ -175,6 +179,7 @@ python -u 007_hpc_vllm_extraction.py \
     --model "${MODEL_DIR}" \
     --max-model-len 4096 \
     --gpu-mem-util 0.90 \
+    ${INPUT:+--input "${INPUT}"} \
     ${LIMIT:+--limit "${LIMIT}"} \
     "$@"
 
