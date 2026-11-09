@@ -10,16 +10,28 @@
 #SBATCH --mem=64G
 #SBATCH --job-name=omics_extract
 #SBATCH --output=logs/extract_%j.log
+# Without this, a site default of --export=NONE strips the submitting shell's
+# environment and INPUT=/MODEL=/LIMIT= silently do nothing: jobs 61299710 and
+# 61303311 both re-ran hypertension when INPUT=psc_datasets.xlsx was set.
+#SBATCH --export=ALL
 
 # Batched LLM metadata annotation over a dataset table from
 # 008_fetch_datasets.py. Defaults to hypertension_datasets.xlsx.
 #
-#   sbatch 007_hpc_extraction.sh --redo-all                 # hypertension
-#   INPUT=psc_datasets.xlsx sbatch 007_hpc_extraction.sh --redo-all
-#   LIMIT=20 sbatch 007_hpc_extraction.sh --redo-all        # smoke test first
+# PREFER THE ARGUMENT FORM. Anything after the script name is passed straight
+# through to the Python entrypoint, so it cannot be lost to Slurm's
+# environment handling:
 #
-# Output and checkpoint are derived from INPUT, so two diseases cannot
-# overwrite each other's results.
+#   sbatch 007_hpc_extraction.sh --redo-all --input psc_datasets.xlsx
+#   sbatch 007_hpc_extraction.sh --redo-all --input psc_datasets.xlsx --limit 20
+#   sbatch 007_hpc_extraction.sh --redo-all                 # hypertension default
+#
+# INPUT=/LIMIT=/MODEL= still work, now that --export=ALL is set above, but the
+# argument form is the one to trust.
+#
+# Output and checkpoint are derived from the input, so two diseases cannot
+# overwrite each other's results. The log echoes all three paths -- check them
+# before assuming the job annotated what you meant.
 #
 # RUN THE SMOKE TEST FIRST. It confirms the venv, the weights and the guided
 # decoding path before you spend a full queue slot.
@@ -173,6 +185,7 @@ PY
 echo ""
 echo "model=${MODEL_DIR}"
 echo "rows=$( [ -n "${LIMIT:-}" ] && echo "first ${LIMIT}" || echo "all" )"
+echo "INPUT env=${INPUT:-<unset>}   args=$*"
 echo ""
 
 python -u 007_hpc_vllm_extraction.py \
