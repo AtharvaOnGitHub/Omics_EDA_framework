@@ -62,6 +62,7 @@ DISEASE_QUERY = ""
 THIS_YEAR = dt.date.today().year
 MIN_YEAR = THIS_YEAR - 20
 GEO_TERM = ""
+SYNONYMS: List[str] = []   # extra disease terms for the client-side matcher
 HTTP_TIMEOUT = 240
 REQUEST_SLEEP = 0.5
 USER_AGENT = "omics-dataset-aggregator/1.0 (research use)"
@@ -147,37 +148,60 @@ def _listify(x: Any) -> List[str]:
 def _flag_single_cell(*texts: str) -> bool:
     return any(bool(SC_PATTERN.search(t)) for t in texts if t)
 
-# Generic modifiers that carry no disease signal. Dropping them is what makes
+# Words that carry no disease-specific signal. Dropping them is what makes
 # "primary sclerosing cholangitis" match a record labelled only "sclerosing
-# cholangitis" or "cholangitis".
+# cholangitis", and what stops "colon cancer" matching breast cancer: with
+# "cancer" treated as distinctive, any-token matching fires on every oncology
+# dataset in the repository.
 _GENERIC_TERMS = {
     "primary", "secondary", "acute", "chronic", "idiopathic", "familial",
     "disease", "disorder", "syndrome", "the", "and", "of",
+    # Oncology breadth words: real in a title, useless for discriminating
+    # between cancers.
+    "cancer", "cancers", "carcinoma", "carcinomas", "tumor", "tumour",
+    "tumors", "tumours", "neoplasm", "neoplasms", "neoplasia", "malignant",
+    "malignancy", "metastatic", "metastasis",
 }
 
 
 def _disease_tokens(query: str) -> List[str]:
     words = re.findall(r"[a-z0-9]+", (query or "").lower())
-    return [w for w in words if len(w) >= 5 and w not in _GENERIC_TERMS]
+    tokens = [w for w in words if len(w) >= 5 and w not in _GENERIC_TERMS]
+    if tokens:
+        return tokens
+    # Every word was generic (a bare "cancer" query). Returning nothing would
+    # match nothing, so fall back rather than silently collect zero rows.
+    return [w for w in words if len(w) >= 5]
 
 
 def _disease_match(query: str, *texts: str) -> bool:
     """
-    Recall-first disease match: true if the full phrase appears, or if ANY
-    distinctive token does.
+    Recall-first disease match against --disease plus any --synonyms: true if
+    a full phrase appears, or if ANY distinctive token of one does.
 
     Deliberately loose. An exact-phrase test against a curated repository
     returns nothing for a rare disease -- CELLxGENE found 0 PSC datasets on
     `query in blob` -- and the LLM annotation stage downstream is what
     separates primary from secondary. Over-collecting here is cheap; a
     dataset never retrieved is invisible.
+
+    Synonyms exist because token matching cannot bridge vocabulary: "colon
+    cancer" shares no token with "colorectal carcinoma". Keep each synonym
+    specific, since every synonym contributes its tokens under ANY semantics
+    -- "colorectal" is a good one, a bare "adenocarcinoma" is not.
     """
     blob = " ".join(t.lower() for t in texts if t)
     if not blob:
         return False
-    if (query or "").lower().strip() in blob:
-        return True
-    return any(tok in blob for tok in _disease_tokens(query))
+    for term in [query, *SYNONYMS]:
+        term = (term or "").lower().strip()
+        if not term:
+            continue
+        if term in blob:
+            return True
+        if any(tok in blob for tok in _disease_tokens(term)):
+            return True
+    return False
 
 
 def _get(url: str, params: Optional[Dict] = None, **kw) -> requests.Response:
@@ -936,6 +960,12 @@ def main() -> None:
                     help="raw Entrez expression for GEO, replacing "
                          "'<disease>[All Fields]'. Use it to OR synonyms. The "
                          "year and entry-type clauses are still appended.")
+    ap.add_argument("--synonyms", default="",
+                    help="comma-separated extra disease terms for the "
+                         "non-GEO sources, e.g. 'colorectal'. Token "
+                         "matching cannot bridge vocabulary: 'colon "
+                         "cancer' shares no word with 'colorectal "
+                         "carcinoma'. Keep them specific.")
     ap.add_argument("--slug", default=None,
                     help="output filename prefix (default: slugified --disease)")
     ap.add_argument("--outdir", default=".")
@@ -954,10 +984,11 @@ def main() -> None:
             sys.exit(f"Unknown source(s): {unknown}. Choose from {ALL_SOURCES}.")
 
     # The fetchers read these as globals at call time.
-    global DISEASE_QUERY, MIN_YEAR, GEO_TERM
+    global DISEASE_QUERY, MIN_YEAR, GEO_TERM, SYNONYMS
     DISEASE_QUERY = args.disease
     MIN_YEAR = THIS_YEAR - args.years
     GEO_TERM = args.geo_term
+    SYNONYMS = [s.strip() for s in args.synonyms.split(",") if s.strip()]
 
     slug = args.slug or _slugify(args.disease)
     outdir = pathlib.Path(args.outdir)
@@ -965,6 +996,8 @@ def main() -> None:
 
     log.info("disease=%r  years=%d (%d-%d)  sources=%s  slug=%s",
              DISEASE_QUERY, args.years, MIN_YEAR, THIS_YEAR, ",".join(sources), slug)
+    if SYNONYMS:
+        log.info("synonyms (non-GEO sources): %s", SYNONYMS)
     if GEO_TERM:
         log.info("GEO term override: %s", GEO_TERM)
 
